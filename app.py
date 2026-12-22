@@ -331,48 +331,32 @@ class ICloudPDMenubar(rumps.App):
         threading.Thread(target=_fetch_and_show, daemon=True).start()
 
     def on_reauth(self, _):
-        """Prompt for MFA code and run re-authentication."""
-        # Step 1: Ask for MFA code
-        window = rumps.Window(
-            message=t("reauth_message"),
-            title=t("reauth_title"),
-            default_text="",
-            ok=t("reauth_ok"),
-            cancel=t("reauth_cancel"),
-            dimensions=(220, 24),
-        )
-        response = window.run()
-        if not response.clicked:
-            return
-
-        mfa_code = response.text.strip()
-        if not re.match(r"^\d{6}$", mfa_code):
-            rumps.notification(
-                "icloudpd Monitor",
-                t("invalid_code"),
-                t("invalid_code_msg"),
-            )
-            return
-
-        # Step 2: Run re-auth in background thread
+        """Start re-authentication so Apple can push a code to trusted devices."""
         def _do_reauth():
             self._update_ui("syncing", t("auth_in_progress"))
-            AppHelper.callAfter(lambda: setattr(self.mfa_reauth_item, 'title', t("reauth_in_progress")))
+            AppHelper.callAfter(lambda: setattr(self.mfa_reauth_item, "title", t("reauth_in_progress")))
             AppHelper.callAfter(lambda: self.mfa_reauth_item.set_callback(None))
+            rumps.notification(
+                "icloudpd Monitor",
+                t("reauth_push_title"),
+                t("reauth_push_msg"),
+            )
 
             try:
-                # Use interactive SSH channel for the auth-only command
-                # The reauth.sh script deletes cookies and runs icloudpd --auth-only
-                # which expects interactive 2FA input
-                result = self._run_interactive_reauth(mfa_code)
+                result = self._run_interactive_reauth()
 
-                if result["success"]:
+                if result.get("cancelled"):
+                    rumps.notification(
+                        "icloudpd Monitor",
+                        t("reauth_cancelled"),
+                        t("reauth_cancelled_msg"),
+                    )
+                elif result["success"]:
                     rumps.notification(
                         "icloudpd Monitor",
                         t("auth_success"),
                         t("auth_session_renewed"),
                     )
-                    # Restart container to pick up new session
                     self.ssh.execute(f"docker restart {CONTAINER_NAME}", timeout=60)
                     time.sleep(3)
                 else:
@@ -396,8 +380,54 @@ class ICloudPDMenubar(rumps.App):
         self.mfa_reauth_item.title = t("reauth_button")
         self.mfa_reauth_item.set_callback(self.on_reauth)
 
-    def _run_interactive_reauth(self, mfa_code):
-        """Run icloudpd --auth-only interactively and feed MFA code."""
+    def _ask_mfa_code(self):
+        """Ask for the Apple device code on the main thread. Returns code, or None if cancelled."""
+        result = {"code": None}
+        done = threading.Event()
+
+        def _show():
+            while True:
+                window = rumps.Window(
+                    message=t("reauth_message"),
+                    title=t("reauth_title"),
+                    default_text="",
+                    ok=t("reauth_ok"),
+                    cancel=t("reauth_cancel"),
+                    dimensions=(280, 24),
+                )
+                response = window.run()
+                if not response.clicked:
+                    result["code"] = None
+                    break
+                mfa_code = response.text.strip()
+                if re.match(r"^\d{6}$", mfa_code):
+                    result["code"] = mfa_code
+                    break
+                rumps.notification(
+                    "icloudpd Monitor",
+                    t("invalid_code"),
+                    t("invalid_code_msg"),
+                )
+            done.set()
+
+        AppHelper.callAfter(_show)
+        if not done.wait(timeout=180):
+            return None
+        return result["code"]
+
+    def _mfa_prompt_seen(self, output):
+        text = output.lower()
+        return (
+            "enter the code" in text
+            or "verification code" in text
+            or "two-factor authentication code" in text
+            or "two-factor" in text
+            or "2fa" in text
+            or "please enter" in text
+        )
+
+    def _run_interactive_reauth(self):
+        """Start icloudpd --auth-only, wait for the device prompt, then submit the code."""
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(
@@ -409,13 +439,10 @@ class ICloudPDMenubar(rumps.App):
         )
 
         try:
-            # Run reauth via docker exec with pseudo-tty
             channel = client.get_transport().open_session()
-            channel.settimeout(90)
+            channel.settimeout(300)
             channel.get_pty()
 
-            # Use the container's reauth mechanism:
-            # Delete old cookies, run icloudpd --auth-only
             reauth_cmd = (
                 f"docker exec -i {CONTAINER_NAME} sh -c '"
                 f"rm -f /config/{COOKIE_FILE} /config/{COOKIE_FILE}.session 2>/dev/null; "
@@ -432,41 +459,53 @@ class ICloudPDMenubar(rumps.App):
             output = ""
             mfa_sent = False
             start_time = time.time()
+            prompt_deadline = start_time + 90
+            finish_deadline = start_time + 360
 
-            while time.time() - start_time < 80:
+            while time.time() < finish_deadline:
                 if channel.recv_ready():
                     chunk = channel.recv(4096).decode("utf-8", errors="replace")
                     output += chunk
 
-                    # Look for MFA code prompt and send code
-                    if not mfa_sent and ("enter the code" in output.lower()
-                                         or "verification code" in output.lower()
-                                         or "two-factor" in output.lower()
-                                         or "2fa" in output.lower()
-                                         or "please enter" in output.lower()):
-                        time.sleep(1)
+                    if not mfa_sent and self._mfa_prompt_seen(output):
+                        mfa_code = self._ask_mfa_code()
+                        if not mfa_code:
+                            channel.close()
+                            return {"success": False, "cancelled": True, "output": output}
                         channel.sendall(mfa_code + "\n")
                         mfa_sent = True
 
                 if channel.exit_status_ready():
-                    # Drain remaining output
                     while channel.recv_ready():
                         output += channel.recv(4096).decode("utf-8", errors="replace")
                     break
 
+                if not mfa_sent and time.time() > prompt_deadline:
+                    channel.close()
+                    return {
+                        "success": False,
+                        "error": t("reauth_no_prompt"),
+                        "output": output,
+                    }
+
                 time.sleep(0.5)
 
-            exit_code = channel.recv_exit_status()
+            if not channel.exit_status_ready():
+                channel.close()
+                return {
+                    "success": False,
+                    "error": t("reauth_timeout"),
+                    "output": output,
+                }
 
-            # Check for success indicators
+            exit_code = channel.recv_exit_status()
             output_lower = output.lower()
             if exit_code == 0 or "authentication successful" in output_lower or "great" in output_lower:
                 return {"success": True, "output": output}
-            else:
-                # Extract last meaningful line as error
-                lines = [l.strip() for l in output.strip().split("\n") if l.strip()]
-                error_msg = lines[-1] if lines else f"Exit code: {exit_code}"
-                return {"success": False, "error": error_msg, "output": output}
+
+            lines = [l.strip() for l in output.strip().split("\n") if l.strip()]
+            error_msg = lines[-1] if lines else f"Exit code: {exit_code}"
+            return {"success": False, "error": error_msg, "output": output}
 
         finally:
             client.close()

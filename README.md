@@ -17,7 +17,7 @@ A macOS menu bar app for monitoring and controlling the [icloudpd](https://githu
 | **Status Display** | ☁️ Running · ⛅ Stopped · 🌧 Error · ⚠️ MFA Warning |
 | **Container Control** | Start, stop, restart via menu |
 | **MFA Monitoring** | Shows expiration date and remaining days of the 2FA session |
-| **MFA Renewal** | Enter a 6-digit code directly through the app |
+| **MFA Renewal** | Starts Apple's device prompt, then accepts the 6-digit code in the app |
 | **Logs** | Fetch recent log lines and view them in TextEdit |
 | **Auto-Polling** | Status updates every 30 seconds |
 | **Autostart** | Launches automatically on login via LaunchAgent |
@@ -189,6 +189,7 @@ Check `/tmp/icloudpd-monitor.err` for error messages. Common cause: `config.py` 
 
 ### MFA renewal fails
 - The container must be running
+- Approve the Apple prompt on a trusted device, then enter the 6-digit code
 - The code must be 6 digits
 - If issues persist: check container logs via the app
 
