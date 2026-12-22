@@ -59,7 +59,7 @@ pip install -r requirements.txt
 | Package | Version | Purpose |
 |---------|---------|---------|
 | [rumps](https://github.com/jaredks/rumps) | ≥ 0.4.0 | macOS menu bar framework (based on PyObjC) |
-| [paramiko](https://www.paramiko.org/) | ≥ 3.0.0 | SSH connection to the Unraid server |
+| [paramiko](https://www.paramiko.org/) | ≥ 5.0.0 | SSH connection to the Unraid server |
 
 These automatically pull in the following sub-dependencies:
 
